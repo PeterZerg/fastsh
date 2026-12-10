@@ -4,6 +4,7 @@ mod exec;
 mod fallback;
 mod fence;
 mod fs_ops;
+mod pathmap;
 mod preprocess;
 pub(crate) mod search;
 mod syntax;

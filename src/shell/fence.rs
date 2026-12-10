@@ -85,6 +85,9 @@ impl ExecCtx {
 /// Normalizes `/f/...`, `F:/...`, and `F:\...` into a native Windows `PathBuf`.
 pub fn normalize_windows_path(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
+    if let Some(mapped) = super::pathmap::map_operand(trimmed) {
+        return mapped;
+    }
     let bytes = trimmed.as_bytes();
     if bytes.len() >= 2 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() {
         if bytes.len() == 2 {

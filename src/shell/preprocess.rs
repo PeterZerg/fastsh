@@ -713,6 +713,13 @@ pub fn preprocess_command(cmd: &str) -> String {
                 b' ' | b'\t' | b'\n' | b'\r' | b'=' | b'>' | b'<' | b'(' | b';' | b',' | b'|' | b'&'
             );
 
+        if !suppress_msys && (i == 0 || is_shell_op_byte(bytes[i - 1])) {
+            if let Some(n) = super::pathmap::rewrite_at(cmd, i, &mut out) {
+                i += n;
+                continue;
+            }
+        }
+
         if at_boundary && match_unc_start(bytes, i, false) {
             out.push_str("//");
             i = rewrite_windows_path_segment(cmd, i + 2, false, &mut out);
@@ -1190,7 +1197,7 @@ fn is_option_value_equals(bytes: &[u8], i: usize) -> bool {
     bytes.get(j) == Some(&b'-')
 }
 
-fn msys_drive_exists(letter: u8) -> bool {
+pub(super) fn msys_drive_exists(letter: u8) -> bool {
     let idx = letter.to_ascii_uppercase().wrapping_sub(b'A');
     if idx >= 26 {
         return false;
