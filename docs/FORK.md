@@ -46,12 +46,17 @@ errors stay errors.
 Never PATH, never WSL. Under `--root` there is no fallback and the parse error ends with
 ` (bash fallback disabled under --root)`.
 
-**D4 Wrapper contract.** The unchanged command text goes in env `FASTSH_SCRIPT` and runs as
-`bash -n` (with `-O extglob`), then `eval`.
+**D4 Wrapper contract.** The unchanged command text goes in env `FASTSH_SCRIPT`. It is checked, then run with
+`eval`. The check parses the script as the body of a function inside the running bash (`extglob` on), which
+defines `__fastsh` and executes nothing. Only a script that fails that parse is checked again by a
+`bash -n -O extglob` child, and that child's status and message are the result. The EXIT trap hands a bash that
+dies during the parse (malformed `$(...)`) to the same child.
 
 - A script rejected by `-n` runs nothing; bash's status is returned (2 for an unfinished `if`, 127 for a malformed `$(...)` in double quotes).
 - A script that passes runs with ordinary bash semantics. Errors that appear only at expansion time (arithmetic in an expanding heredoc) happen after earlier commands ran.
-- An inherited `BASH_ENV` runs before the check.
+- An inherited `BASH_ENV` runs before the check, once on the fast path and twice when the child check runs.
+- `extglob` is on only during the check; the script runs with it off unless it turns it on.
+- A script with an unbalanced `}` followed by a later `{` (`echo A`, `}`, `echo B`, `{` on separate lines) closes the function early and passes the fast parse; the text between the two braces runs during the check and the child then rejects the script with status 2. No other script shape was found that differs from `bash -n` (24 probe scripts).
 - The environment block limits a script to 32,767 characters.
 
 **D5 Boundary.** `run_boundary` owns cancel, timeout, Job Object kill, cache invalidation of the cwd (or
@@ -115,4 +120,5 @@ Run through a `.cmd` and a script file, with no PowerShell environment transport
 | Wrapper, `exit 7` in a loop | exit 7 |
 | Wrapper, quoted heredoc with `${arr[0]} $((1+)) $HOME don't` | printed literally |
 | Wrapper with `BASH_ENV` set | startup code runs before the check |
-| `-n` pre-check cost, 20 runs of a 3-line loop | 33 ms eval only, 61 ms through the wrapper |
+| Check cost, 20 runs of a 3-line loop (loaded host) | eval only 91.8 ms; `bash -n` child wrapper 152.0 ms; function-parse wrapper 94.0 ms |
+| Rejected: `( set -n; eval "$S" ) && eval "$S"` | `set -n` does not stop `eval`: `echo FIRST > m.txt` then `if true; then` wrote `m.txt` and printed `FIRST` for a malformed `$(...)`; 128.2 ms |

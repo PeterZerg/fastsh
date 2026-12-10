@@ -7,8 +7,25 @@ use super::boundary::{insert_ci, merged_env, run_boundary, Lookup};
 use super::{CancelHandle, RunOutput};
 
 const SCRIPT_VAR: &str = "FASTSH_SCRIPT";
-const WRAPPER: &str =
-    r#""$BASH" --noprofile --norc -O extglob -n -c "$FASTSH_SCRIPT" && eval "$FASTSH_SCRIPT""#;
+macro_rules! check {
+    () => {
+        r#""$BASH" --noprofile --norc -O extglob -n -c "$FASTSH_SCRIPT""#
+    };
+}
+
+/// Fast path: the script is parsed whole as a function body inside the running bash, which
+/// defines a function and runs nothing. A script that fails there is checked again by the
+/// authoritative `bash -n` child, whose status and message are the result; the EXIT trap does the
+/// same when bash dies while parsing the body.
+const WRAPPER: &str = concat!(
+    "shopt -s extglob; trap 'trap - EXIT; ",
+    check!(),
+    " || exit $?' EXIT; ",
+    r#"eval "__fastsh() { :"$'\n'"$FASTSH_SCRIPT"$'\n'"}" 2>/dev/null || { trap - EXIT; "#,
+    check!(),
+    " || exit $?; }; ",
+    r#"trap - EXIT; shopt -u extglob; unset -f __fastsh; eval "$FASTSH_SCRIPT""#
+);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Engine {
@@ -419,6 +436,29 @@ mod tests {
         assert!(out.stderr.starts_with('S'), "{}", out.stderr);
         assert_eq!(out.exit_code, 2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sx_slow_path_reports_what_bash_n_reports() {
+        let Some(_lane) = gb().await else { return };
+
+        let out = run_command("echo FIRST\necho \"$(if true; then)\"", None, None).await.unwrap();
+        assert_eq!((out.stdout.as_str(), out.exit_code), ("", 127), "{}", out.stderr);
+        assert!(out.stderr.contains("-c: line 2: syntax error near unexpected token"), "{}", out.stderr);
+
+        let out = run_command("echo FIRST\nif true; then", None, None).await.unwrap();
+        assert_eq!((out.stdout.as_str(), out.exit_code), ("", 2), "{}", out.stderr);
+        assert!(out.stderr.contains("-c: line 3: syntax error: unexpected end of file"), "{}", out.stderr);
+
+        let out = run_command("cat <<EOF\nabc", None, None).await.unwrap();
+        assert_eq!((out.stdout.as_str(), out.exit_code), ("abc\n", 0), "{}", out.stderr);
+
+        let out = run_command("echo a \\", None, None).await.unwrap();
+        assert_eq!((out.stdout.as_str(), out.exit_code), ("a \\\n", 0), "{}", out.stderr);
+
+        let out = run_command("echo [$r][$e][$1]; declare -F; shopt extglob", None, None).await.unwrap();
+        assert!(out.stdout.starts_with("[][][]\nextglob"), "{}", out.stdout);
+        assert!(out.stdout.contains("off"), "{}", out.stdout);
     }
 
     #[tokio::test]
