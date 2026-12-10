@@ -722,11 +722,10 @@ fn should_allow_native_shell(cmd: &str, is_daemon: bool) -> bool {
         || NATIVE_SHELL_ALLOW_TOKENS.iter().any(|tok| low.contains(tok))
 }
 
-/// Early returns, in priority order. All are neutral (`allow_json`) except the last.
-/// 1. hook disabled; 2. host not configured; 3. empty or invalid input;
-/// 4. not the host's shell tool (Claude Code and Zcode: `tool_name` must be exactly `Bash`);
-/// 5. empty command; 6. native-shell exemption; 7. Claude Code only: fastsh cannot parse the
-/// command. Anything else is denied.
+/// Early returns, in priority order, all neutral (`allow_json`): hook disabled; host not
+/// configured; empty or invalid input; not the host's shell tool (Claude Code and Zcode need
+/// `tool_name` exactly `Bash`); empty command; native-shell exemption; Claude Code only, a
+/// command fastsh cannot parse. Anything else is denied.
 fn evaluate_pre_tool_use_hook_with_homes(
     host: HookHost,
     stdin_json: &str,
