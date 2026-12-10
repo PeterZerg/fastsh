@@ -456,9 +456,9 @@ mod tests {
         let out = run_command("echo a \\", None, None).await.unwrap();
         assert_eq!((out.stdout.as_str(), out.exit_code), ("a \\\n", 0), "{}", out.stderr);
 
-        let out = run_command("echo [$r][$e][$1]; declare -F; shopt extglob", None, None).await.unwrap();
-        assert!(out.stdout.starts_with("[][][]\nextglob"), "{}", out.stdout);
-        assert!(out.stdout.contains("off"), "{}", out.stdout);
+        let probe = "for i in 1; do echo [$r][$e][$1]; declare -F __fastsh; echo $?; shopt -q extglob; echo $?; done";
+        let out = run_command(probe, None, None).await.unwrap();
+        assert_eq!(out.stdout, "[][][]\n1\n1\n", "{}", out.stderr);
     }
 
     #[tokio::test]
