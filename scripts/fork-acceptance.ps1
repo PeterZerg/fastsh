@@ -1,7 +1,10 @@
 <#
 .SYNOPSIS
     Black-box acceptance rows for the fork features (Git Bash fallback, path mapping,
-    PowerShell route). Drives the CLI of a built fastsh.exe and reads exact bytes.
+    PowerShell route). Drives the CLI of a built fastsh.exe and reads exact bytes: Invoke-Run
+    copies stdout and stderr from the process BaseStreams (FX-RAW), waits for exit and both
+    EOFs, and exposes them as Bytes/ErrBytes plus UTF-8 decodes Out/Err. Rows on fastsh-defined
+    output compare Out exactly; rows whose bytes come from another program use Norm.
     Compatible with Windows PowerShell 5.1 and PowerShell 7+.
 #>
 [CmdletBinding()]
@@ -25,6 +28,7 @@ $FxSub = Join-Path $FxDir 'sub'
 $FxPs = Join-Path $FxDir 'ps'
 $FxTemp = Join-Path $FxDir 't mp'
 $FxRoot = Join-Path $FxDir 'root'
+$FxTmp = Join-Path $FxDir 'tmp first'
 $Uuml = [string][char]0xFC
 $Han = [string][char]0x6F22
 $Tick = [string][char]96
@@ -71,7 +75,8 @@ function Invoke-Run {
         [string]$Cwd,
         [string]$Lane,
         [string]$Root = '',
-        [string]$Temp = $FxTemp
+        [string]$Temp = $FxTemp,
+        [string]$Tmp = ''
     )
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $ExePath
@@ -81,29 +86,31 @@ function Invoke-Run {
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
-    $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
     $e = $psi.EnvironmentVariables
     $e['TEMP'] = $Temp
-    $e['TMP'] = $Temp
+    $e['TMP'] = if ($Tmp) { $Tmp } else { $Temp }
     if ($Lane -eq 'gb') { $e['FASTSH_BASH'] = $script:GitBash } else { $e['FASTSH_BASH'] = 'none' }
     if ($Root) { $e['FASTSH_ROOT'] = $Root } elseif ($e.ContainsKey('FASTSH_ROOT')) { $e.Remove('FASTSH_ROOT') }
 
     $p = [System.Diagnostics.Process]::Start($psi)
     $ms = New-Object System.IO.MemoryStream
+    $ems = New-Object System.IO.MemoryStream
     $copy = $p.StandardOutput.BaseStream.CopyToAsync($ms)
-    $err = $p.StandardError.ReadToEndAsync()
+    $errCopy = $p.StandardError.BaseStream.CopyToAsync($ems)
     if (-not $p.WaitForExit($TimeoutMs)) {
         $p.Kill()
         throw "timeout after $TimeoutMs ms: $Cmd"
     }
     $copy.Wait()
-    $err.Wait()
+    $errCopy.Wait()
     $bytes = $ms.ToArray()
+    $errBytes = $ems.ToArray()
     return [pscustomobject]@{
-        Bytes = $bytes
-        Out   = [Text.Encoding]::UTF8.GetString($bytes)
-        Err   = $err.Result
-        Code  = $p.ExitCode
+        Bytes    = $bytes
+        ErrBytes = $errBytes
+        Out      = [Text.Encoding]::UTF8.GetString($bytes)
+        Err      = [Text.Encoding]::UTF8.GetString($errBytes)
+        Code     = $p.ExitCode
     }
 }
 
@@ -145,6 +152,9 @@ function Test-Lane([string]$Lane) {
     $r = Invoke-Run -Cmd 'cd /tmp && pwd' -Cwd $FxDir -Lane $Lane
     Check "$Lane/PM-I1" ((PathKey $r.Out) -eq (PathKey $FxTemp)) "out=[$($r.Out)] err=[$($r.Err)]"
 
+    $r = Invoke-Run -Cmd 'cd /tmp && pwd' -Cwd $FxDir -Lane $Lane -Tmp $FxTmp
+    Check "$Lane/PM-I1b" ((PathKey $r.Out) -eq (PathKey $FxTmp)) "out=[$($r.Out)] err=[$($r.Err)]"
+
     foreach ($q in @('cat /tmp/q.txt', "cat '/tmp/q.txt'")) {
         $r = Invoke-Run -Cmd $q -Cwd $FxDir -Lane $Lane
         Check "$Lane/PM-I2 $q" ($r.Out.Trim() -eq 'q' -and $r.Code -eq 0) "out=[$($r.Out)] err=[$($r.Err)]"
@@ -178,26 +188,26 @@ function Test-Lane([string]$Lane) {
     Check "$Lane/PS-2" ($r.Out -eq ('a.txt' + $CR + $NL + 'b.txt' + $CR + $NL) -and $r.Err -eq '' -and $r.Code -eq 0) "out=[$($r.Out)] err=[$($r.Err)] code=$($r.Code)"
 
     $r = Invoke-Run -Cmd 'Write-Output x; exit 5' -Cwd $FxDir -Lane $Lane
-    Check "$Lane/PS-3a" ($r.Out.Trim() -eq 'x' -and $r.Err -eq '' -and $r.Code -eq 5) "out=[$($r.Out)] err=[$($r.Err)] code=$($r.Code)"
+    Check "$Lane/PS-3a" ($r.Out -eq ('x' + $CR + $NL) -and $r.Err -eq '' -and $r.Code -eq 5) "out=[$($r.Out)] err=[$($r.Err)] code=$($r.Code)"
 
     $r = Invoke-Run -Cmd ("Get-Item '" + (Join-Path $FxDir "absent-$nonce") + "'") -Cwd $FxDir -Lane $Lane
     Check "$Lane/PS-3b" ($r.Out -eq '' -and $r.Err -match 'Cannot find path' -and $r.Code -eq 1) "out=[$($r.Out)] err=[$($r.Err)] code=$($r.Code)"
 
     $r = Invoke-Run -Cmd 'Write-Output s; cmd /c exit 7; Write-Output ok' -Cwd $FxDir -Lane $Lane
-    Check "$Lane/PS-3c" ((Norm $r.Out) -eq ('s' + $NL + 'ok' + $NL) -and $r.Code -eq 0) "out=[$($r.Out)] code=$($r.Code)"
+    Check "$Lane/PS-3c" ($r.Out -eq ('s' + $CR + $NL + 'ok' + $CR + $NL) -and $r.Code -eq 0) "out=[$($r.Out)] code=$($r.Code)"
 
     $r = Invoke-Run -Cmd 'Write-Output s; cmd /c exit 7' -Cwd $FxDir -Lane $Lane
-    Check "$Lane/PS-3d" ((Norm $r.Out) -eq ('s' + $NL) -and $r.Code -eq 1) "out=[$($r.Out)] code=$($r.Code)"
+    Check "$Lane/PS-3d" ($r.Out -eq ('s' + $CR + $NL) -and $r.Code -eq 1) "out=[$($r.Out)] code=$($r.Code)"
 
     $r = Invoke-Run -Cmd "Get-NoSuch$nonce" -Cwd $FxDir -Lane $Lane
     Check "$Lane/PS-3e" ($r.Err -match 'is not recognized as the name of a cmdlet' -and $r.Code -eq 1) "err=[$($r.Err)] code=$($r.Code)"
 
     $r = Invoke-Run -Cmd 'Get-Item absent; Write-Output ok' -Cwd $FxDir -Lane $Lane
-    Check "$Lane/PS-3f" ($r.Out.Trim() -eq 'ok' -and $r.Err -ne '' -and $r.Code -eq 0) "out=[$($r.Out)] err=[$($r.Err)] code=$($r.Code)"
+    Check "$Lane/PS-3f" ($r.Out -eq ('ok' + $CR + $NL) -and $r.Err -ne '' -and $r.Code -eq 0) "out=[$($r.Out)] err=[$($r.Err)] code=$($r.Code)"
 
     $r = Invoke-Run -Cmd "Write-Output $Uuml$Han; Write-Error $Uuml$Han" -Cwd $FxDir -Lane $Lane
     $hex = Hex $r.Bytes
-    Check "$Lane/PS-4" (($hex -eq 'C3 BC E6 BC A2 0D 0A' -or $hex -eq 'C3 BC E6 BC A2 0A') -and $r.Err.Contains("$Uuml$Han") -and -not $r.Err.Contains('#< CLIXML')) "hex=[$hex] err=[$($r.Err)]"
+    Check "$Lane/PS-4" ($hex -eq 'C3 BC E6 BC A2 0D 0A' -and $r.Err.Contains("$Uuml$Han") -and -not $r.Err.Contains('#< CLIXML')) "hex=[$hex] err=[$($r.Err)]"
 
     $r = Invoke-Run -Cmd 'Get-Thing' -Cwd $FxSub -Lane $Lane
     Check "$Lane/PS-5" ($r.Out.Trim() -eq 'hi' -and $r.Code -eq 0) "out=[$($r.Out)] err=[$($r.Err)]"
@@ -210,7 +220,7 @@ function Test-Lane([string]$Lane) {
 
     $cmd = 'Write-Output ''a"b'' "c' + $Tick + '"d" ''$x'' ''' + $Uuml + ''''
     $r = Invoke-Run -Cmd $cmd -Cwd $FxDir -Lane $Lane
-    Check "$Lane/TR-PS" ((Norm $r.Out) -eq ('a"b' + $NL + 'c"d' + $NL + '$x' + $NL + $Uuml + $NL)) "out=[$($r.Out)] err=[$($r.Err)]"
+    Check "$Lane/TR-PS" ($r.Out -eq ('a"b' + $CR + $NL + 'c"d' + $CR + $NL + '$x' + $CR + $NL + $Uuml + $CR + $NL)) "out=[$($r.Out)] err=[$($r.Err)]"
 
     if ($gb) {
         $r = Invoke-Run -Cmd "for i in 1; do printf '\000\377\001\n'; done" -Cwd $FxDir -Lane $Lane
@@ -226,7 +236,7 @@ try {
         $script:GitBash = Find-GitBash
         if (-not $script:GitBash) { throw 'lane gb requested but Git Bash was not found' }
     }
-    New-Item -ItemType Directory -Force -Path $FxSub, $FxPs, $FxTemp, (Join-Path $FxRoot 'tmp') | Out-Null
+    New-Item -ItemType Directory -Force -Path $FxSub, $FxPs, $FxTemp, $FxTmp, (Join-Path $FxRoot 'tmp') | Out-Null
     foreach ($n in 'a', 'b', 'c') { Set-Content -LiteralPath (Join-Path $FxPs "$n.txt") -Value $n }
     Set-Content -LiteralPath (Join-Path $FxSub 'data.txt') -Value 'initial_old'
     Set-Content -LiteralPath (Join-Path $FxSub 'Get-Thing.cmd') -Value '@echo hi'
