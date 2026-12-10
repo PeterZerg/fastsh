@@ -48,7 +48,7 @@ jobs:
 
       - name: Fork acceptance rows
         shell: pwsh
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/fork-acceptance.ps1 -ExePath .\target\release\fastsh.exe -Lanes none,gb *>&1 | Tee-Object -FilePath fork-acceptance.log
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/fork-acceptance.ps1 -ExePath .\target\release\fastsh.exe *>&1 | Tee-Object -FilePath fork-acceptance.log
 
       - uses: actions/upload-artifact@v4
         with:
