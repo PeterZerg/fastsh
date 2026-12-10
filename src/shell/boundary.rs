@@ -17,33 +17,32 @@ pub(super) enum Lookup {
     Decline,
 }
 
+impl Lookup {
+    /// A failed lookup: "command not found" exits 127, any other error exits 1.
+    pub(super) fn failed(msg: String) -> Self {
+        let code = if msg.contains("command not found") { 127 } else { 1 };
+        Self::Fail(code, msg)
+    }
+}
+
 pub(super) type Env = Cow<'static, HashMap<OsString, OsString>>;
 
 type Outcome = (i32, String, String);
 
+enum Worker {
+    Declined,
+    Done(Outcome),
+}
+
 /// Inserts `key`, removing any existing entry whose name differs only in case.
 pub(super) fn insert_ci(env: &mut HashMap<OsString, OsString>, key: &OsStr, val: OsString) {
-    let stale = env
-        .keys()
-        .find(|k| {
-            k.to_string_lossy()
-                .eq_ignore_ascii_case(&key.to_string_lossy())
-        })
-        .cloned();
-    if let Some(stale) = stale {
-        env.remove(&stale);
-    }
+    let name = key.to_string_lossy();
+    env.retain(|k, _| !k.to_string_lossy().eq_ignore_ascii_case(&name));
     env.insert(key.to_owned(), val);
 }
 
 pub(super) fn sync_live_env_var(env: &mut HashMap<OsString, OsString>, name: &str) {
-    let stale = env
-        .keys()
-        .find(|k| k.to_string_lossy().eq_ignore_ascii_case(name))
-        .cloned();
-    if let Some(stale) = stale {
-        env.remove(&stale);
-    }
+    env.retain(|k, _| !k.to_string_lossy().eq_ignore_ascii_case(name));
     if let Some(live) = std::env::var_os(name) {
         env.insert(OsString::from(name), live);
     }
@@ -65,10 +64,13 @@ pub(super) fn merged_env(
 }
 
 /// Runs one external process under the shared cancel, timeout, cache-invalidation
-/// and decoding rules. `Lookup::Decline` yields `Ok(None)`.
+/// and decoding rules. `lookup` sees the same `env` the child is spawned with;
+/// `Lookup::Decline` yields `Ok(None)`. The deadline is `start + timeout_ms`
+/// for every caller, and `runner_win::run_external` re-checks it and the abort
+/// flag right before the process is created, so a lookup that outlives a 124 starts nothing.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_boundary(
-    lookup: impl FnOnce() -> Lookup + Send + 'static,
+    lookup: impl FnOnce(&Env) -> Lookup + Send + 'static,
     args: Vec<OsString>,
     env: Env,
     cwd: PathBuf,
@@ -112,11 +114,13 @@ pub(super) async fn run_boundary(
     let stats_for_ext = stats.clone();
     let abort_ev_for_ext = abort_event.clone();
 
-    let mut handle = tokio::task::spawn_blocking(move || -> Option<Outcome> {
-        let exe = match lookup() {
+    let mut handle = tokio::task::spawn_blocking(move || -> Worker {
+        let exe = match lookup(&env) {
             Lookup::Exe(p) => p,
-            Lookup::Fail(code, msg) => return Some((code, String::new(), format!("{msg}\n"))),
-            Lookup::Decline => return None,
+            Lookup::Fail(code, msg) => {
+                return Worker::Done((code, String::new(), format!("{msg}\n")))
+            }
+            Lookup::Decline => return Worker::Declined,
         };
         let res = runner_win::run_external::<std::io::Empty>(
             &exe,
@@ -131,7 +135,7 @@ pub(super) async fn run_boundary(
         if let Some(root) = &invalidate_root {
             workspace_cache::global().invalidate_tree(root);
         }
-        Some(match res {
+        Worker::Done(match res {
             Ok(ext) => {
                 if ext.reaped_helpers > 0 {
                     stats_for_ext
@@ -167,7 +171,7 @@ pub(super) async fn run_boundary(
             .map_err(|e| anyhow::anyhow!("direct external task failed: {e}"))?
     } else {
         enum RaceOutcome {
-            Done(Result<Option<Outcome>, tokio::task::JoinError>),
+            Done(Result<Worker, tokio::task::JoinError>),
             Cancelled,
             TimedOut,
         }
@@ -201,17 +205,16 @@ pub(super) async fn run_boundary(
                     runner_win::signal_event(ev);
                 }
                 match tokio::time::timeout(Duration::from_millis(120), &mut handle).await {
-                    Ok(Ok(done)) => {
-                        let (_, out, err) = done.unwrap_or_default();
-                        Some((124, out, err))
+                    Ok(Ok(Worker::Done((_, out, err)))) => Worker::Done((124, out, err)),
+                    Ok(Ok(Worker::Declined)) | Err(_) => {
+                        Worker::Done((124, String::new(), String::new()))
                     }
                     Ok(Err(join_err)) => return Err(join_err.into()),
-                    Err(_elapsed) => Some((124, String::new(), String::new())),
                 }
             }
         }
     };
-    let Some((exit_code, stdout, stderr)) = joined else {
+    let Worker::Done((exit_code, stdout, stderr)) = joined else {
         return Ok(None);
     };
 
@@ -230,12 +233,12 @@ pub(super) async fn run_boundary(
 mod tests {
     use super::*;
 
-    fn missing() -> Lookup {
-        Lookup::Fail(127, "nonexistent_zz: command not found".to_string())
+    fn missing(_: &Env) -> Lookup {
+        Lookup::failed("nonexistent_zz: command not found".to_string())
     }
 
     async fn run(
-        lookup: impl FnOnce() -> Lookup + Send + 'static,
+        lookup: impl FnOnce(&Env) -> Lookup + Send + 'static,
         timeout_ms: Option<u64>,
         cancel: Option<&CancelHandle>,
     ) -> anyhow::Result<Option<RunOutput>> {
@@ -253,24 +256,72 @@ mod tests {
         .await
     }
 
+    fn tripwire() -> (Arc<std::sync::atomic::AtomicBool>, impl FnOnce(&Env) -> Lookup + Send) {
+        let hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = hit.clone();
+        (hit, move |_: &Env| {
+            seen.store(true, Ordering::SeqCst);
+            Lookup::Decline
+        })
+    }
+
     #[tokio::test]
     async fn bd1_pre_cancelled_is_124_before_lookup() {
         let cancel = CancelHandle::new();
         cancel.cancel();
-        let out = run(missing, None, Some(&cancel)).await.unwrap().unwrap();
+        let (hit, lookup) = tripwire();
+        let out = run(lookup, None, Some(&cancel)).await.unwrap().unwrap();
         assert_eq!(out.exit_code, 124);
+        assert!(!hit.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
-    async fn bd2_zero_timeout_is_124() {
-        let out = run(missing, Some(0), None).await.unwrap().unwrap();
+    async fn bd2_zero_timeout_is_124_before_lookup() {
+        let (hit, lookup) = tripwire();
+        let out = run(lookup, Some(0), None).await.unwrap().unwrap();
         assert_eq!(out.exit_code, 124);
         assert!(out.timed_out);
+        assert!(!hit.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
-    async fn bd3_decline_yields_none() {
-        assert!(run(|| Lookup::Decline, None, None).await.unwrap().is_none());
+    async fn bd3_decline_yields_none_with_and_without_a_timeout() {
+        assert!(run(|_| Lookup::Decline, None, None).await.unwrap().is_none());
+        assert!(run(|_| Lookup::Decline, Some(5_000), None)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn bd5_no_child_starts_after_the_deadline_passed_during_lookup() {
+        let marker = std::env::temp_dir().join(format!("fastsh_bd5_{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let env = merged_env(None);
+        let comspec = runner_win::resolve_executable(OsStr::new("cmd"), &std::env::temp_dir(), &env).unwrap();
+        let name = marker.file_name().unwrap().to_string_lossy().into_owned();
+        let args = vec![OsString::from("/c"), OsString::from(format!("echo x>{name}"))];
+        let out = run_boundary(
+            move |_: &Env| {
+                std::thread::sleep(Duration::from_millis(400));
+                Lookup::Exe(comspec)
+            },
+            args,
+            Cow::Owned(env),
+            std::env::temp_dir(),
+            None,
+            false,
+            Instant::now(),
+            Some(100),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.exit_code, 124);
+        assert!(out.timed_out);
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert!(!marker.exists());
     }
 
     #[tokio::test]
@@ -278,6 +329,18 @@ mod tests {
         let out = run(missing, None, None).await.unwrap().unwrap();
         assert_eq!(out.exit_code, 127);
         assert_eq!(out.stderr, "nonexistent_zz: command not found\n");
+    }
+
+    #[test]
+    fn insert_ci_removes_every_differently_cased_alias() {
+        let mut env = HashMap::from([
+            (OsString::from("Path"), OsString::from("1")),
+            (OsString::from("PATH"), OsString::from("2")),
+            (OsString::from("other"), OsString::from("3")),
+        ]);
+        insert_ci(&mut env, OsStr::new("path"), OsString::from("X"));
+        assert_eq!(env.len(), 2);
+        assert_eq!(env[OsStr::new("path")], "X");
     }
 
     #[test]

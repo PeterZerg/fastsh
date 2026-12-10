@@ -40,7 +40,7 @@ use crate::workspace_cache;
 use super::fallback::{self, Engine};
 use super::ps_route;
 use super::syntax::{has_heredoc, parse_chain, ChainErr};
-use super::boundary::{merged_env, run_boundary, sync_live_env_var, Lookup};
+use super::boundary::{merged_env, run_boundary, sync_live_env_var, Env, Lookup};
 use super::fence::{
     blocked_root_err, canonicalize_clean, check_path_within_root_access, is_reparse_or_symlink,
     normalize_windows_path, resolve_arg_path, resolve_cwd, ExecCtx, PathAccess,
@@ -3729,9 +3729,9 @@ async fn try_direct_external(
     let lookup = {
         let name = name.clone();
         let cwd = cwd_owned.clone();
-        move || match runner_win::resolve_executable(OsStr::new(&name), &cwd, proc_env) {
+        move |env: &Env| match runner_win::resolve_executable(OsStr::new(&name), &cwd, env) {
             Ok(p) => Lookup::Exe(p),
-            Err(msg) => Lookup::Fail(if msg.contains("command not found") { 127 } else { 1 }, msg),
+            Err(msg) => Lookup::failed(msg),
         }
     };
     run_boundary(

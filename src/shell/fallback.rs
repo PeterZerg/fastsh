@@ -83,7 +83,7 @@ pub(super) async fn run(
         .map(OsString::from)
         .to_vec();
     run_boundary(
-        move || Lookup::Exe(bash),
+        move |_| Lookup::Exe(bash),
         args,
         std::borrow::Cow::Owned(env),
         cwd.to_path_buf(),

@@ -3,7 +3,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use super::boundary::{merged_env, run_boundary, Lookup};
+use super::boundary::{merged_env, run_boundary, Env, Lookup};
 use super::exec::{is_builtin_name, lookup_env_ci};
 use super::{CancelHandle, RunOutput};
 use crate::runner_win;
@@ -36,7 +36,7 @@ pub(super) fn should_route(cmd: &str, root: Option<&Path>) -> bool {
 }
 
 /// Runs `cmd` as Windows PowerShell 5.1 source. `Ok(None)` means a program of that name
-/// exists on PATH or in `cwd`, so the normal path runs it.
+/// exists in `cwd` or on PATH, so the normal path runs it.
 pub(super) async fn run(
     cmd: &str,
     cwd: &Path,
@@ -48,17 +48,14 @@ pub(super) async fn run(
 ) -> anyhow::Result<Option<RunOutput>> {
     let env = merged_env(extra_env);
     let lookup = {
-        let env = env.clone();
         let cwd = cwd.to_path_buf();
         let word = first_word(cmd).to_string();
-        move || {
-            if runner_win::resolve_executable(OsStr::new(&word), &cwd, &env).is_ok() {
-                return Lookup::Decline;
-            }
-            match lookup_env_ci(&env, "SystemRoot") {
+        move |env: &Env| match runner_win::resolve_executable(OsStr::new(&word), &cwd, env) {
+            Ok(_) => Lookup::Decline,
+            Err(_) => match lookup_env_ci(env, "SystemRoot") {
                 Some(root) => Lookup::Exe(PathBuf::from(root).join(POWERSHELL)),
                 None => Lookup::Fail(1, "SystemRoot is not set".to_string()),
-            }
+            },
         }
     };
     let args = ["-NoProfile", "-NonInteractive", "-Command"]
