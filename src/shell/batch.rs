@@ -333,7 +333,7 @@ pub async fn run_batch_with_opts_cancel(
                 let (out_val, file_val) = match &res {
                     Ok(r) => {
                         let trimmed = r.stdout.trim_end().to_string();
-                        let file_opt = if referenced_ids.contains(&idx) || trimmed.len() > 4096 {
+                        let file_opt = if ok && (referenced_ids.contains(&idx) || trimmed.len() > 4096) {
                             crate::output::save_overflow_file(&r.stdout)
                                 .ok()
                                 .map(|p| {
