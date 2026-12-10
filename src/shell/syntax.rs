@@ -43,7 +43,7 @@ fn is_word_start(b: &[u8], i: usize) -> bool {
     i == 0
         || matches!(
             b[i - 1],
-            b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'(' | b')' | b'`'
+            b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'(' | b')' | b'`' | b'<' | b'>'
         )
 }
 
@@ -86,10 +86,12 @@ pub(crate) fn has_heredoc(cmd: &str) -> bool {
             }
             b'"' => stack.push(Frame::Dq),
             b'\'' if !in_dq => {
-                i = b[i + 1..]
-                    .iter()
-                    .position(|&x| x == b'\'')
-                    .map_or(b.len(), |p| i + p + 2);
+                let ansi_c = i > 0 && b[i - 1] == b'$';
+                let mut j = i + 1;
+                while j < b.len() && b[j] != b'\'' {
+                    j += if ansi_c && b[j] == b'\\' { 2 } else { 1 };
+                }
+                i = j + 1;
                 continue;
             }
             b'`' => {
@@ -174,6 +176,10 @@ mod tests {
             "echo \"`cat <<EOF`\"",
             "echo a#<<EOF",
             "cat << EOF",
+            "echo $'it\\'s'; cat <<EOF",
+            "cat <<-\tEOF\n\tx\n\tEOF",
+            "cat <<EOF\r\nx\r\nEOF\r\n",
+            "echo \"$(echo \")\"; cat <<EOF",
         ] {
             assert!(has_heredoc(s), "{s}");
         }
@@ -183,6 +189,8 @@ mod tests {
     fn heredoc_not_detected() {
         for s in [
             "echo ok # <<EOF",
+            "echo x >#<<EOF",
+            "echo $'a\\'<<EOF'",
             "echo \\<<EOF",
             "echo '<<EOF' \"<<EOF\"",
             "cat <<<w",
@@ -193,6 +201,13 @@ mod tests {
         ] {
             assert!(!has_heredoc(s), "{s}");
         }
+    }
+
+    #[test]
+    fn complexity_scan_stays_active_without_a_heredoc() {
+        let long = format!("{}b", "a | ".repeat(100));
+        assert!(matches!(parse_chain(&long), Err(ChainErr::Early(_))));
+        assert!(has_heredoc(&format!("cat <<'EOF'\n{long}\nEOF")));
     }
 
     #[test]
