@@ -37,6 +37,7 @@ use crate::runner_win;
 use crate::web;
 use crate::workspace_cache;
 
+use super::syntax::parse_chain;
 use super::boundary::{merged_env, run_boundary, sync_live_env_var, Lookup};
 use super::fence::{
     blocked_root_err, canonicalize_clean, check_path_within_root_access, is_reparse_or_symlink,
@@ -4058,14 +4059,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         ));
     }
 
-    validate_shell_complexity(cmd).map_err(anyhow::Error::msg)?;
-    let normalized_cmd = preprocess_command(cmd);
-    let param_cmd =
-        preprocess_param_expansions(&normalized_cmd).map_err(anyhow::Error::msg)?;
-    let arith_cmd =
-        preprocess_arithmetic(&param_cmd).map_err(anyhow::Error::msg)?;
-    let mut list =
-        parser::parse(&arith_cmd).map_err(|e| anyhow::anyhow!("shell parse error: {e}"))?;
+    let mut list = parse_chain(cmd).map_err(|e| anyhow::anyhow!(e.message()))?;
 
     let mut ast_info = AstWalkInfo::default();
     if let Some(extra) = extra_env {

@@ -795,6 +795,9 @@ fn evaluate_pre_tool_use_hook_with_homes(
     if should_allow_native_shell(cmd, is_daemon) {
         return allow_json(host);
     }
+    if host == HookHost::ClaudeCode && !crate::shell::syntax_supported(cmd) {
+        return allow_json(host);
+    }
     deny_json(host)
 }
 
@@ -3897,6 +3900,69 @@ mod tests {
         assert!(codex_after.contains("desc = \"\"\""));
         assert!(!codex_after.contains("[mcp_servers.fastsh.env]"));
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn claude_hook_passes_unparseable_bash_through_only_for_claude() {
+        let (base, homes) = temp_homes("hook_unparseable");
+        let exe = std::env::current_exe().unwrap();
+        let agy_cfg_dir = homes.user_profile.join(".gemini").join("config");
+        fs::create_dir_all(&agy_cfg_dir).unwrap();
+        for (path, root) in [
+            (agy_cfg_dir.join("mcp_config.json"), "mcpServers"),
+            (homes.user_profile.join(".claude.json"), "mcpServers"),
+        ] {
+            upsert_json_servers(
+                &path,
+                &[root],
+                JsonServerShape::Standard,
+                None,
+                &exe,
+                &["mcp".into()],
+            )
+            .unwrap();
+        }
+        let claude = |cmd: &str| {
+            let payload = json!({"tool_name": "Bash", "tool_input": {"command": cmd}});
+            evaluate_pre_tool_use_hook_with_homes(
+                HookHost::ClaudeCode,
+                &payload.to_string(),
+                Some(&homes),
+            )
+        };
+        let agy = |cmd: &str| {
+            let payload = json!({"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}});
+            evaluate_pre_tool_use_hook_with_homes(
+                HookHost::Antigravity,
+                &payload.to_string(),
+                Some(&homes),
+            )
+        };
+        let is_deny = |s: &str| s.contains("\"deny\"");
+
+        assert!(is_deny(&claude("ls -la")));
+        for cmd in [
+            "for i in 1 2; do echo $i; done",
+            "git commit -m \"$(cat <<'EOF'\nmsg\nEOF\n)\"",
+            "echo ${arr[0]}",
+        ] {
+            assert_eq!(claude(cmd), "{}", "{cmd}");
+            assert!(is_deny(&agy(cmd)), "{cmd}");
+        }
+        for cmd in ["cd /tmp && ls", "Get-ChildItem | Select -First 2", "echo $((1 << 4))"] {
+            assert!(is_deny(&claude(cmd)), "{cmd}");
+        }
+
+        let powershell = json!({"tool_name": "PowerShell", "tool_input": {"command": "for ($i=0;;){}"}});
+        assert_eq!(
+            evaluate_pre_tool_use_hook_with_homes(
+                HookHost::ClaudeCode,
+                &powershell.to_string(),
+                Some(&homes),
+            ),
+            "{}"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 

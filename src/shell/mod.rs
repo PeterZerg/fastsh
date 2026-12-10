@@ -5,6 +5,7 @@ mod fence;
 mod fs_ops;
 mod preprocess;
 pub(crate) mod search;
+mod syntax;
 mod text_ops;
 
 use std::path::PathBuf;
@@ -29,6 +30,7 @@ pub(crate) use fs_ops::{
     arg_strings, format_path_display, read_text_inputs, stdin_is_connected, utc_ymdhms_from_secs,
 };
 pub use preprocess::preprocess_command;
+pub(crate) use syntax::syntax_supported;
 
 /// Cancellation handle wired to MCP `RequestContext.ct` or batch cancellation.
 #[derive(Clone, Default)]
