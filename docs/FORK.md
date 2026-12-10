@@ -14,7 +14,12 @@ file under `src/shell/`, with one-line hooks in upstream code.
 ## Decisions
 
 **D1 Hook.** For Claude Code's Bash tool, a command that fastsh cannot parse gets `{}`
-(normal permission flow) instead of deny. Every other command, and every other host, is unchanged.
+(no hook decision; Claude Code's own permission flow applies, so it is not a guaranteed allow)
+instead of deny. Claude Code and Zcode payloads need `tool_name` exactly `Bash`; any other value, or none, is neutral.
+Every other command, and every other host, is unchanged. The pass-through covers the whole Bash
+invocation, so `echo a; cat <<EOF ...` is passed as one unit. Return order: hook disabled, host
+unconfigured, invalid input, other tool, empty command, native-shell exemption (upstream token match
+anywhere in the text), unparseable command (Claude Code only), deny.
 
 | Host and tool | Unparseable command |
 |---|---|
@@ -28,7 +33,7 @@ file under `src/shell/`, with one-line hooks in upstream code.
 
 **D2 Heredoc and fallback trigger.** `has_heredoc` is one linear pass: escapes, single and double
 quotes, `$(` and backtick contexts, arithmetic, comments and here-strings are understood; bodies are
-never scanned. Order in `run_command`: PowerShell route, then heredoc to the engine (complexity scan
+never scanned (ANSI-C `$'...'` strings and `#` after `<`/`>` follow bash). Order in `run_command`: PowerShell route, then heredoc to the engine (complexity scan
 skipped), then the upstream chain. Only a parser error falls back; complexity, `${}` and `$(( ))`
 errors stay errors.
 
@@ -51,15 +56,19 @@ Never PATH, never WSL. Under `--root` there is no fallback and the parse error e
 
 **D5 Boundary.** `run_boundary` owns cancel, timeout, Job Object kill, cache invalidation of the cwd (or
 root) tree, raw-byte capture and lossy-decode accounting for direct externals, the fallback and the
-PowerShell route alike.
+PowerShell route alike. The deadline is `start + timeout_ms` for every caller. The lookup runs on the
+blocking worker with the same environment the child is spawned with, and `run_external` re-checks the
+deadline and abort flag right before process creation, so a lookup that outlives a 124 starts nothing.
+Cancel and zero timeout are answered before any lookup. A declined lookup is `Worker::Declined`.
 
-**D7 Paths.** `/tmp[/...]` maps to `%TEMP%` (else `%TMP%`); `/mnt/<d>[/...]` maps to `<D>:/` when the drive
+**D7 Paths.** `/tmp[/...]` maps to `%TMP%` (else `%TEMP%`, empty values skipped), the order Git Bash uses; `/mnt/<d>[/...]` maps to `<D>:/` when the drive
 exists. Operands go through `normalize_windows_path`. In command text only an unquoted word start is
 rewritten (never after `=` or `,`), with TEMP inserted double-quoted and `\ " $` and backtick escaped.
-Quoted words and quoted external-program arguments are not mapped.
+Quoted words and quoted external-program arguments are not mapped. The mapping reads fastsh's own
+process environment; a request-level `TEMP`/`TMP` is seen by the child, not by the mapping.
 
 **D8 PowerShell route.** The first word has the `Verb-Noun` shape, is not a built-in, and no program of
-that name resolves on PATH or in cwd. The whole command runs as Windows PowerShell 5.1 source through
+that name resolves in cwd or on PATH (`resolve_executable`, same environment as the child). The whole command runs as Windows PowerShell 5.1 source through
 `-NoProfile -NonInteractive -Command` with UTF-8 stdout. Stdout keeps PowerShell's CRLF.
 
 **D9 PowerShell exit status.** `exit N` gives N; otherwise 0 when the last statement succeeded and 1 when
@@ -68,12 +77,14 @@ it failed. An earlier error does not change the status. A native command's code 
 
 ## Path differences between engines
 
-`/tmp` resolves to the same TEMP in fastsh and in Git Bash. `/mnt/<d>` works only on the fastsh path,
+`/tmp` resolves to the same directory in fastsh and in Git Bash. `/mnt/<d>` works only on the fastsh path,
 because Git Bash has no `/mnt`. There is no `/home` mapping.
 
 ## Limitations
 
 - The `session` tool has no fallback.
+- Without `powershell.exe` under the process `SystemRoot`, a `Verb-Noun` command gives the ordinary "command not found" (127).
+- Claude Code's own PowerShell tool is not covered by the hook (the matcher is `Bash`).
 - No WSL engine, no warm PowerShell host, no hook rewrite; each returns only with the triggers in the plan.
 - Path mapping and the PowerShell route have no switch.
 - Linux-only tools are unavailable inside Git Bash.
@@ -87,3 +98,21 @@ because Git Bash has no `/mnt`. There is no `/home` mapping.
 | Undo path mapping or the PowerShell route | swap back `fastsh.prev.exe`, restart the clients, and confirm every recorded process id and start time is gone |
 
 Check a rollback with a fresh client: `for i in 1; do echo x; done` must give the baseline parse error.
+
+## Git Bash probes (PortableGit 5.3.20, `C:\Users\peterzerg\tools\PortableGit\bin\bash.exe`)
+
+Run through a `.cmd` and a script file, with no PowerShell environment transport.
+
+| Probe | Result |
+|---|---|
+| `/tmp` with TMP=a, TEMP=b | `cd /tmp && pwd -W` gives a; `mount` shows `/tmp ... usertemp` |
+| TMP unset, TEMP=b | b |
+| TMP=a, TEMP unset | a |
+| Wrapper, unfinished `if` after `echo FIRST > m.txt` | exit 2, nothing written |
+| Wrapper, `echo FIRST` then `echo "$(if true; then)"` | exit 127, no `FIRST` |
+| Wrapper, `echo FIRST` then heredoc with `$((1+))` | `FIRST`, then exit 1 |
+| Wrapper, `shopt -s extglob` then `echo @(a\|b)` | `@(a\|b)`, exit 0 |
+| Wrapper, `exit 7` in a loop | exit 7 |
+| Wrapper, quoted heredoc with `${arr[0]} $((1+)) $HOME don't` | printed literally |
+| Wrapper with `BASH_ENV` set | startup code runs before the check |
+| `-n` pre-check cost, 20 runs of a 3-line loop | 33 ms eval only, 61 ms through the wrapper |
