@@ -6,6 +6,7 @@ mod fence;
 mod fs_ops;
 mod pathmap;
 mod preprocess;
+mod ps_host;
 mod ps_route;
 pub(crate) mod search;
 mod syntax;
@@ -33,6 +34,7 @@ pub(crate) use fs_ops::{
     arg_strings, format_path_display, read_text_inputs, stdin_is_connected, utc_ymdhms_from_secs,
 };
 pub use preprocess::preprocess_command;
+pub(crate) use ps_host::enable as enable_warm_powershell;
 pub(crate) use syntax::syntax_supported;
 
 /// Cancellation handle wired to MCP `RequestContext.ct` or batch cancellation.

@@ -1,8 +1,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -63,13 +63,53 @@ pub(super) fn merged_env(
     env
 }
 
+#[allow(clippy::too_many_arguments)]
+fn spawn_and_wait(
+    exe: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    deadline: Option<Instant>,
+    abort: &AtomicBool,
+    abort_event: Option<&runner_win::OwnedHandle>,
+) -> Result<runner_win::ExternalResult, String> {
+    runner_win::run_external::<std::io::Empty>(exe, args, cwd, env, None, deadline, abort, abort_event)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_boundary(
+    lookup: impl FnOnce(&Env) -> Lookup + Send + 'static,
+    args: Vec<OsString>,
+    env: Env,
+    cwd: PathBuf,
+    invalidate_root: Option<PathBuf>,
+    ephemeral: bool,
+    start: Instant,
+    timeout_ms: Option<u64>,
+    cancel: Option<&CancelHandle>,
+) -> anyhow::Result<Option<RunOutput>> {
+    run_boundary_via(spawn_and_wait, lookup, args, env, cwd, invalidate_root, ephemeral, start, timeout_ms, cancel).await
+}
+
 /// Runs one external process under the shared cancel, timeout, cache-invalidation
 /// and decoding rules. `lookup` sees the same `env` the child is spawned with;
 /// `Lookup::Decline` yields `Ok(None)`. The deadline is `start + timeout_ms`
-/// for every caller, and `runner_win::run_external` re-checks it and the abort
-/// flag right before the process is created, so a lookup that outlives a 124 starts nothing.
+/// for every caller, and `exec` (`runner_win::run_external` unless a caller supplies its own)
+/// must re-check the deadline and the abort flag right before it creates a process,
+/// so a lookup that outlives a 124 starts nothing.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run_boundary(
+pub(super) async fn run_boundary_via(
+    exec: impl FnOnce(
+            &Path,
+            &[OsString],
+            &Path,
+            &HashMap<OsString, OsString>,
+            Option<Instant>,
+            &AtomicBool,
+            Option<&runner_win::OwnedHandle>,
+        ) -> Result<runner_win::ExternalResult, String>
+        + Send
+        + 'static,
     lookup: impl FnOnce(&Env) -> Lookup + Send + 'static,
     args: Vec<OsString>,
     env: Env,
@@ -122,12 +162,11 @@ pub(super) async fn run_boundary(
             }
             Lookup::Decline => return Worker::Declined,
         };
-        let res = runner_win::run_external::<std::io::Empty>(
+        let res = exec(
             &exe,
             &args,
             &cwd,
             &env,
-            None,
             deadline,
             &stats_for_ext.abort_flag,
             abort_ev_for_ext.as_deref(),

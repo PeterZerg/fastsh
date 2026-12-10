@@ -1,6 +1,6 @@
 # Fork changes
 
-This fork adds four behaviours on top of upstream fastsh. Each lives in its own
+This fork adds five behaviours on top of upstream fastsh. Each lives in its own
 file under `src/shell/`, with one-line hooks in upstream code.
 
 | Feature | File | Hook |
@@ -10,6 +10,7 @@ file under `src/shell/`, with one-line hooks in upstream code.
 | Git Bash fallback | `fallback.rs` | trigger in `run_command` |
 | `/tmp` and `/mnt/<d>` mapping | `pathmap.rs` | `normalize_windows_path`, unquoted branch of `preprocess_command` |
 | PowerShell route | `ps_route.rs` | first step in `run_command` |
+| Warm PowerShell host | `ps_host.rs`, `ps_host.ps1` | `run_boundary_via` executor in `ps_route.rs`; `enable_warm_powershell` in the `mcp` arm of `main.rs` |
 
 ## Decisions
 
@@ -80,6 +81,30 @@ that name resolves in cwd or on PATH (`resolve_executable`, same environment as 
 it failed. An earlier error does not change the status. A native command's code is kept only with
 `exit $LASTEXITCODE`.
 
+**D10 Warm PowerShell host.** `fastsh mcp` keeps one Windows PowerShell 5.1 resident for routed cmdlets. The
+CLI (`run`, `batch`) is one process per command and never starts it, so only the long-lived MCP server benefits.
+
+- The first routed command starts the host in the background and runs through the one-shot path, as does every
+  command while the host is starting, busy with another request, dead, or inside the 60-second retry pause after a failed start.
+- The host lives in a kill-on-close Job Object and exits after 10 minutes without a request; the next command
+  after that, after `exit`, and after a timeout or cancel runs one-shot while a new host starts.
+- Requests are serialized. A request is one stdin line (nonce, base64 cwd, base64 command); the host answers on
+  stdout with `0x1E nonce b 0x1E` before the command, `0x1E nonce 0x1F status 0x1E` after it, and on stderr with
+  `0x1E nonce 0x1E`. The nonce is 128 random bits per request, so command output cannot end a request.
+- Each request runs in a fresh runspace on the host's console, with the same UTF-8 prefix line as the one-shot
+  path, so variables, functions, aliases and preferences never carry over and message text matches the one-shot bytes.
+  Environment variables the command set are restored, and the working directory is set for both PowerShell and .NET.
+- Status follows D9: `$?` of the last statement, read at the end of the pipeline; `exit N` ends the host with N.
+- A command is refused before it runs, and then runs one-shot, on a syntax error (the one-shot path renders the
+  canonical message), a missing cwd, a request over 48 KiB, or a request that sets environment variables.
+- Deadline and cancel terminate the host's Job Object, wait up to 500 ms for it to exit and return 124 with the
+  output captured so far. Output past 16 MiB stops the host and adds a note to stderr.
+
+Differences from the one-shot path: a native child that reads standard input blocks until the deadline (stdin is
+the request channel; `[Console]::In` is empty); processes a command leaves running live until the host exits
+(one-shot reaps them when the command ends); the process id, loaded .NET assemblies and modules persist.
+`scripts/fork-bench.ps1` measures both paths.
+
 ## Path differences between engines
 
 `/tmp` resolves to the same directory in fastsh and in Git Bash. `/mnt/<d>` works only on the fastsh path,
@@ -90,7 +115,7 @@ because Git Bash has no `/mnt`. There is no `/home` mapping.
 - The `session` tool has no fallback.
 - Without `powershell.exe` under the process `SystemRoot`, a `Verb-Noun` command gives the ordinary "command not found" (127).
 - Claude Code's own PowerShell tool is not covered by the hook (the matcher is `Bash`).
-- No WSL engine, no warm PowerShell host, no hook rewrite; each returns only with the triggers in the plan.
+- No WSL engine and no hook rewrite; each returns only with the triggers in the plan.
 - Path mapping and the PowerShell route have no switch.
 - Linux-only tools are unavailable inside Git Bash.
 
@@ -100,7 +125,7 @@ because Git Bash has no `/mnt`. There is no `/home` mapping.
 |---|---|
 | Turn fallback off | `FASTSH_BASH=none`, then restart the MCP clients |
 | Turn the hook off | `FASTSH_DISABLE_HOOK=1` (also drops upstream's deny enforcement) |
-| Undo path mapping or the PowerShell route | swap back `fastsh.prev.exe`, restart the clients, and confirm every recorded process id and start time is gone |
+| Undo path mapping, the PowerShell route or the warm host | swap back `fastsh.prev.exe`, restart the clients, and confirm every recorded process id and start time is gone |
 
 Check a rollback with a fresh client: `for i in 1; do echo x; done` must give the baseline parse error.
 

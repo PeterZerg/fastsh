@@ -114,6 +114,49 @@ function Invoke-Run {
     }
 }
 
+function Start-Mcp([string]$Lane) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $ExePath
+    $psi.Arguments = 'mcp'
+    $psi.WorkingDirectory = $FxDir
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.EnvironmentVariables['FASTSH_BASH'] = if ($Lane -eq 'gb') { $script:GitBash } else { 'none' }
+    [void]$psi.EnvironmentVariables.Remove('FASTSH_ROOT')
+    $p = [System.Diagnostics.Process]::Start($psi)
+    [void]$p.StandardError.ReadToEndAsync()
+    $srv = [pscustomobject]@{ Proc = $p; Id = 0 }
+    [void](Send-Mcp $srv 'initialize' @{ protocolVersion = '2025-06-18'; capabilities = @{}; clientInfo = @{ name = 'fx'; version = '0' } } $true)
+    [void](Send-Mcp $srv 'notifications/initialized' @{} $false)
+    return $srv
+}
+
+function Send-Mcp($Srv, [string]$Method, $Params, [bool]$Reply) {
+    $Srv.Id++
+    $msg = [ordered]@{ jsonrpc = '2.0'; method = $Method; params = $Params }
+    if ($Reply) { $msg['id'] = $Srv.Id }
+    $Srv.Proc.StandardInput.WriteLine(($msg | ConvertTo-Json -Depth 6 -Compress))
+    $Srv.Proc.StandardInput.Flush()
+    if (-not $Reply) { return $null }
+    while ($true) {
+        $t = $Srv.Proc.StandardOutput.ReadLineAsync()
+        if (-not $t.Wait($TimeoutMs)) { throw "no MCP reply to $Method" }
+        $j = $t.Result | ConvertFrom-Json
+        if ($j.PSObject.Properties['id'] -and $j.id -eq $Srv.Id) { return $j }
+    }
+}
+
+function Invoke-Mcp($Srv, [string]$Cmd, [string]$Cwd) {
+    $j = Send-Mcp $Srv 'tools/call' @{ name = 'run'; arguments = @{ cmd = $Cmd; cwd = $Cwd } } $true
+    return [pscustomobject]@{ Text = $j.result.content[0].text; IsError = [bool]$j.result.isError }
+}
+
+function Get-HostPids($Srv) {
+    return @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($Srv.Proc.Id) AND Name='powershell.exe'" | ForEach-Object { [int]$_.ProcessId })
+}
+
 function Check([string]$Id, [bool]$Ok, [string]$Detail = '') {
     if ($Ok) {
         Write-Host "PASS $Id"
@@ -221,6 +264,46 @@ function Test-Lane([string]$Lane) {
     $cmd = 'Write-Output ''a"b'' "c' + $Tick + '"d" ''$x'' ''' + $Uuml + ''''
     $r = Invoke-Run -Cmd $cmd -Cwd $FxDir -Lane $Lane
     Check "$Lane/TR-PS" ($r.Out -eq ('a"b' + $CR + $NL + 'c"d' + $CR + $NL + '$x' + $CR + $NL + $Uuml + $CR + $NL)) "out=[$($r.Out)] err=[$($r.Err)]"
+
+    $srv = Start-Mcp $Lane
+    try {
+        $first = Invoke-Mcp $srv 'Write-Output h1' $FxDir
+        Check "$Lane/PS-H1a" ($first.Text -match '^h1\r\n' -and -not $first.IsError) "text=[$($first.Text)]"
+        $deadline = [DateTime]::UtcNow.AddSeconds(30)
+        while (@(Get-HostPids $srv).Count -eq 0 -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 200 }
+        $resident = @(Get-HostPids $srv)
+        $pa = ''
+        for ($i = 0; $i -lt 40 -and $resident.Count -eq 1 -and $pa -ne [string]$resident[0]; $i++) {
+            $pa = ((Invoke-Mcp $srv 'Write-Output $PID' $FxDir).Text -split "\r\n")[0]
+            if ($pa -ne [string]$resident[0]) { Start-Sleep -Milliseconds 250 }
+        }
+        $b = Invoke-Mcp $srv 'Write-Output $PID' $FxDir
+        Check "$Lane/PS-H1b" ($resident.Count -eq 1 -and $pa -eq [string]$resident[0] -and ($b.Text -split "\r\n")[0] -eq $pa) "resident=[$resident] a=[$pa] b=[$($b.Text)]"
+
+        $r1 = Invoke-Mcp $srv 'Get-Location | Select-Object -ExpandProperty Path' $FxSub
+        $r2 = Invoke-Mcp $srv 'Get-Location | Select-Object -ExpandProperty Path' $FxPs
+        Check "$Lane/PS-H2" ((PathKey ($r1.Text -split "\r\n")[0]) -eq (PathKey $FxSub) -and (PathKey ($r2.Text -split "\r\n")[0]) -eq (PathKey $FxPs)) "r1=[$($r1.Text)] r2=[$($r2.Text)]"
+
+        $m = [string][char]30
+        $forged = Invoke-Mcp $srv ('Write-Output ([char]30 + ''ready'' + [char]30); Write-Output real') $FxDir
+        Check "$Lane/PS-H3" ($forged.Text -match ('^' + $m + 'ready' + $m + '\r\nreal\r\n') -and -not $forged.IsError) "text=[$($forged.Text)]"
+
+        $ex = Invoke-Mcp $srv 'Write-Output x; exit 5' $FxDir
+        Check "$Lane/PS-H4a" ($ex.IsError -and $ex.Text -match '^x\r\n' -and $ex.Text -match 'exit 5\]$') "text=[$($ex.Text)]"
+        $after = Invoke-Mcp $srv 'Write-Output after' $FxDir
+        Check "$Lane/PS-H4b" ($after.Text -match '^after\r\n' -and -not $after.IsError) "text=[$($after.Text)]"
+
+        $deadline = [DateTime]::UtcNow.AddSeconds(30)
+        while (@(Get-HostPids $srv).Count -eq 0 -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 200 }
+        $stale = @(Get-HostPids $srv)
+        $srv.Proc.StandardInput.Close()
+        [void]$srv.Proc.WaitForExit(10000)
+        $deadline = [DateTime]::UtcNow.AddSeconds(10)
+        while (@($stale | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue }).Count -gt 0 -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 200 }
+        Check "$Lane/PS-H5" ($stale.Count -eq 1 -and $srv.Proc.HasExited -and @($stale | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue }).Count -eq 0) "stale=[$stale] exited=$($srv.Proc.HasExited)"
+    } finally {
+        if (-not $srv.Proc.HasExited) { $srv.Proc.Kill() }
+    }
 
     if ($gb) {
         $r = Invoke-Run -Cmd "for i in 1; do printf '\000\377\001\n'; done" -Cwd $FxDir -Lane $Lane

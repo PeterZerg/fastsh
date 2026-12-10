@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use super::boundary::{merged_env, run_boundary, Env, Lookup};
+use super::boundary::{merged_env, run_boundary_via, Env, Lookup};
+use super::ps_host;
 use super::exec::{is_builtin_name, lookup_env_ci};
 use super::{CancelHandle, RunOutput};
 use crate::runner_win;
@@ -20,7 +22,7 @@ fn first_word(cmd: &str) -> &str {
 }
 
 /// Windows PowerShell 5.1 under the process's own `SystemRoot`, if it is installed.
-fn powershell_exe() -> Option<PathBuf> {
+pub(super) fn powershell_exe() -> Option<PathBuf> {
     lookup_env_ci(runner_win::cached_process_env_ref(), "SystemRoot")
         .map(|root| PathBuf::from(root).join(POWERSHELL))
         .filter(|exe| exe.is_file())
@@ -68,7 +70,16 @@ pub(super) async fn run(
         .into_iter()
         .chain([OsString::from(format!("{UTF8_STDOUT}{cmd}"))])
         .collect();
-    run_boundary(
+    let host = ps_host::global().filter(|_| extra_env.is_none_or(HashMap::is_empty));
+    let script = cmd.to_string();
+    let exec = move |exe: &Path, args: &[OsString], cwd: &Path, env: &HashMap<OsString, OsString>, deadline: Option<Instant>, abort: &AtomicBool, event: Option<&runner_win::OwnedHandle>| {
+        host.and_then(|h| h.run(&script, cwd, deadline, abort)).map_or_else(
+            || runner_win::run_external::<std::io::Empty>(exe, args, cwd, env, None, deadline, abort, event),
+            Ok,
+        )
+    };
+    run_boundary_via(
+        exec,
         lookup,
         args,
         std::borrow::Cow::Owned(env),

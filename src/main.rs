@@ -943,6 +943,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Commands::Hook { .. } => unreachable!("handled cleanly before runtime startup"),
         Commands::Mcp { root } => {
             let resolved_root = resolve_cli_root(root)?;
+            shell::enable_warm_powershell();
             let mcp = FastshMcp::new(resolved_root);
             let metrics_writer = mcp.metrics_writer();
             let service = mcp.serve(rmcp::transport::stdio()).await?;
