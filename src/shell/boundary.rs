@@ -14,7 +14,6 @@ use crate::{runner_win, workspace_cache};
 pub(super) enum Lookup {
     Exe(PathBuf),
     Fail(i32, String),
-    #[allow(dead_code)]
     Decline,
 }
 

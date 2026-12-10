@@ -6,6 +6,7 @@ mod fence;
 mod fs_ops;
 mod pathmap;
 mod preprocess;
+mod ps_route;
 pub(crate) mod search;
 mod syntax;
 mod text_ops;

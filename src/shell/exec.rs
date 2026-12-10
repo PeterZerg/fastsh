@@ -38,6 +38,7 @@ use crate::web;
 use crate::workspace_cache;
 
 use super::fallback::{self, Engine};
+use super::ps_route;
 use super::syntax::{has_heredoc, parse_chain, ChainErr};
 use super::boundary::{merged_env, run_boundary, sync_live_env_var, Lookup};
 use super::fence::{
@@ -4060,6 +4061,11 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         ));
     }
 
+    if ps_route::should_route(cmd, root_owned.as_deref()) {
+        if let Some(out) = ps_route::run(cmd, &resolved_cwd, extra_env, ephemeral_direct, start, timeout_ms, cancel.as_ref()).await? {
+            return Ok(out);
+        }
+    }
     if root_owned.is_none() && has_heredoc(cmd) {
         if let Engine::Bash(bash) = fallback::current() {
             return fallback::run(bash, cmd, &resolved_cwd, extra_env, ephemeral_direct, start, timeout_ms, cancel.as_ref()).await;
