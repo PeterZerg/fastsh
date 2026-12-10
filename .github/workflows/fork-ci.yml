@@ -1,0 +1,58 @@
+name: Fork CI
+
+on:
+  push:
+    branches:
+      - "fork/**"
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  fork:
+    name: Windows x86_64 fork gate
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      - name: Tests, FASTSH_BASH unset (Git Bash discovered)
+        run: cargo test --locked
+
+      - name: Tests, FASTSH_BASH=none
+        env:
+          FASTSH_BASH: none
+        run: cargo test --locked
+
+      - name: Tests, explicit Git Bash path
+        env:
+          FASTSH_BASH: C:\Program Files\Git\bin\bash.exe
+        run: cargo test --locked
+
+      - name: Clippy (zero warnings)
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Verify release binary
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release.ps1 -ExePath .\target\release\fastsh.exe -ExpectedArch amd64
+
+      - name: Fork acceptance rows
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/fork-acceptance.ps1 -ExePath .\target\release\fastsh.exe -Lanes none,gb *>&1 | Tee-Object -FilePath fork-acceptance.log
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fastsh-fork
+          path: |
+            target/release/fastsh.exe
+            fork-acceptance.log
