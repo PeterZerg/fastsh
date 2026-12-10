@@ -498,6 +498,52 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn job(id: &str, cmd: &str, after: &[&str], after_any: &[&str]) -> crate::shell::BatchJob {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
+        crate::shell::BatchJob {
+            id: Some(id.to_string()),
+            cmd: cmd.to_string(),
+            cwd: None,
+            timeout_ms: None,
+            after: ids(after),
+            after_any: ids(after_any),
+        }
+    }
+
+    #[tokio::test]
+    async fn ep3_fallback_output_feeds_out_and_file_variables() {
+        let Some(_lane) = gb().await else { return };
+        let jobs = vec![
+            job("a", "for i in 1; do echo hello; done", &[], &[]),
+            job("b", "echo \"[$OUT_a]\"", &["a"], &[]),
+            job("c", "cat \"$FILE_a\"", &["a"], &[]),
+        ];
+        let out = crate::shell::run_batch_with_opts(jobs, Some(2), None, false).await;
+        let stdout = |i: usize| out.results[i].as_ref().unwrap().stdout.clone();
+        assert_eq!(stdout(0), "hello\n");
+        assert_eq!(stdout(1), "[hello]\n");
+        assert_eq!(stdout(2), "hello\n");
+        assert_eq!(fallback_launches(), 1);
+    }
+
+    #[tokio::test]
+    async fn ep4_failed_fallback_skips_after_and_still_feeds_after_any() {
+        let Some(_lane) = gb().await else { return };
+        let jobs = vec![
+            job("p", "for i in 1; do echo out; echo err >&2; exit 3; done", &[], &[]),
+            job("s", "echo should_not_run", &["p"], &[]),
+            job("t", "echo \"[$OUT_p][$FILE_p]\"", &[], &["p"]),
+        ];
+        let out = crate::shell::run_batch_with_opts(jobs, Some(2), None, false).await;
+        let p = out.results[0].as_ref().unwrap();
+        assert_eq!((p.stdout.as_str(), p.stderr.as_str(), p.exit_code), ("out\n", "err\n", 3));
+        assert!(out.results[1]
+            .as_ref()
+            .unwrap_err()
+            .contains("skipped: dependency 'p' failed"));
+        assert_eq!(out.results[2].as_ref().unwrap().stdout, "[out][]\n");
+    }
+
     const WINPID_SCRIPT: &str = "cat /proc/$$/winpid > p; sleep 30 & cat /proc/$!/winpid >> p; sh -c 'cat /proc/$$/winpid >> p; exec sleep 30'";
 
     fn pid_alive(pid: &str) -> bool {

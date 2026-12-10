@@ -130,6 +130,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batch_routes_report_stdout_stderr_and_exit_per_job() {
+        let job = |id: &str, cmd: &str, after: &[&str]| crate::shell::BatchJob {
+            id: Some(id.to_string()),
+            cmd: cmd.to_string(),
+            cwd: None,
+            timeout_ms: None,
+            after: after.iter().map(|s| s.to_string()).collect(),
+            after_any: Vec::new(),
+        };
+        let absent = std::env::temp_dir().join(format!("fastsh-absent-{}", std::process::id()));
+        let jobs = vec![
+            job("a", "Write-Output x", &[]),
+            job("b", &format!("Get-Item '{}'", absent.display()), &[]),
+            job("c", "echo \"[$OUT_a]\"", &["a"]),
+        ];
+        let out = crate::shell::run_batch_with_opts(jobs, Some(2), None, false).await;
+        let a = out.results[0].as_ref().unwrap();
+        assert_eq!((a.stdout.as_str(), a.exit_code), ("x\r\n", 0), "{}", a.stderr);
+        let b = out.results[1].as_ref().unwrap();
+        assert_eq!((b.stdout.as_str(), b.exit_code), ("", 1));
+        assert!(b.stderr.contains("Cannot find path"), "{}", b.stderr);
+        assert_eq!(out.results[2].as_ref().unwrap().stdout, "[x]\n");
+    }
+
+    #[tokio::test]
     async fn root_keeps_the_baseline_not_found() {
         let dir = std::env::temp_dir().join(format!("fastsh ps6 {}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
