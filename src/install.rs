@@ -722,6 +722,11 @@ fn should_allow_native_shell(cmd: &str, is_daemon: bool) -> bool {
         || NATIVE_SHELL_ALLOW_TOKENS.iter().any(|tok| low.contains(tok))
 }
 
+/// Early returns, in priority order. All are neutral (`allow_json`) except the last.
+/// 1. hook disabled; 2. host not configured; 3. empty or invalid input;
+/// 4. not the host's shell tool (Claude Code and Zcode: `tool_name` must be exactly `Bash`);
+/// 5. empty command; 6. native-shell exemption; 7. Claude Code only: fastsh cannot parse the
+/// command. Anything else is denied.
 fn evaluate_pre_tool_use_hook_with_homes(
     host: HookHost,
     stdin_json: &str,
@@ -768,10 +773,8 @@ fn evaluate_pre_tool_use_hook_with_homes(
                 .get("tool_name")
                 .or_else(|| val.get("toolName"))
                 .and_then(|v| v.as_str());
-            if let Some(n) = name {
-                if n != "Bash" {
-                    return allow_json(host);
-                }
+            if name != Some("Bash") {
+                return allow_json(host);
             }
             let args = val.get("tool_input").or_else(|| val.get("toolInput"));
             let cmd = args
@@ -3963,6 +3966,25 @@ mod tests {
             ),
             "{}"
         );
+        for payload in [
+            json!({"tool_input": {"command": "ls -la"}}),
+            json!({"tool_name": null, "tool_input": {"command": "ls -la"}}),
+            json!({"tool_name": 7, "tool_input": {"command": "ls -la"}}),
+            json!({"tool_name": "bash", "tool_input": {"command": "ls -la"}}),
+            json!({"tool_name": "Monitor", "tool_input": {"command": "ls -la"}}),
+        ] {
+            assert_eq!(
+                evaluate_pre_tool_use_hook_with_homes(
+                    HookHost::ClaudeCode,
+                    &payload.to_string(),
+                    Some(&homes),
+                ),
+                "{}",
+                "{payload}"
+            );
+        }
+        assert_eq!(claude("echo before; cat <<EOF\nx\nEOF\nls -la"), "{}");
+        assert_eq!(claude("for i in 1; do :; done # allow-shell"), "{}");
         let _ = fs::remove_dir_all(&base);
     }
 
