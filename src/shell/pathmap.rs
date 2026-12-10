@@ -12,16 +12,22 @@ thread_local! {
     static TEST_TEMP: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-/// `%TEMP%` (or `%TMP%`) with forward slashes and no trailing slash.
+/// The directory Git Bash mounts as `/tmp` (`GetTempPath` order: `TMP`, then `TEMP`, empty values
+/// skipped), with forward slashes and no trailing slash. Rule A and Rule B both read it here.
+fn temp_from(get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    ["TMP", "TEMP"]
+        .iter()
+        .filter_map(|k| get(k))
+        .find(|t| !t.is_empty())
+        .map(|t| t.replace('\\', "/").trim_end_matches('/').to_string())
+}
+
 fn temp_dir() -> Option<String> {
     #[cfg(test)]
     if let Some(t) = TEST_TEMP.with(|t| t.borrow().clone()) {
         return Some(t);
     }
-    ["TEMP", "TMP"]
-        .iter()
-        .find_map(|k| std::env::var(k).ok())
-        .map(|t| t.replace('\\', "/").trim_end_matches('/').to_string())
+    temp_from(|k| std::env::var(k).ok())
 }
 
 /// Maps a leading `/tmp` or `/mnt/<d>` that ends where `at_end` says; returns the mapping and bytes consumed.
@@ -143,6 +149,21 @@ mod tests {
         assert_eq!(m("/mnt/q/x"), None);
         assert_eq!(m("/mnt/cd/x"), None);
         assert_eq!(map_word_with("/tmp/x", None, drives), None);
+    }
+
+    #[test]
+    fn tmp_wins_over_temp_and_empty_values_are_skipped() {
+        let pick = |tmp: Option<&str>, temp: Option<&str>| {
+            temp_from(|k| match k {
+                "TMP" => tmp.map(str::to_string),
+                _ => temp.map(str::to_string),
+            })
+        };
+        assert_eq!(pick(Some("C:\\a"), Some("C:\\b")).as_deref(), Some("C:/a"));
+        assert_eq!(pick(None, Some("C:\\b\\")).as_deref(), Some("C:/b"));
+        assert_eq!(pick(Some(""), Some("C:\\b")).as_deref(), Some("C:/b"));
+        assert_eq!(pick(Some(""), Some("")), None);
+        assert_eq!(pick(None, None), None);
     }
 
     #[test]
