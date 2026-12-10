@@ -19,6 +19,13 @@ fn first_word(cmd: &str) -> &str {
     &t[..end]
 }
 
+/// Windows PowerShell 5.1 under the process's own `SystemRoot`, if it is installed.
+fn powershell_exe() -> Option<PathBuf> {
+    lookup_env_ci(runner_win::cached_process_env_ref(), "SystemRoot")
+        .map(|root| PathBuf::from(root).join(POWERSHELL))
+        .filter(|exe| exe.is_file())
+}
+
 /// True when the first word has the cmdlet shape `Verb-Noun` and is not a fastsh built-in.
 pub(super) fn should_route(cmd: &str, root: Option<&Path>) -> bool {
     if root.is_some() {
@@ -36,7 +43,8 @@ pub(super) fn should_route(cmd: &str, root: Option<&Path>) -> bool {
 }
 
 /// Runs `cmd` as Windows PowerShell 5.1 source. `Ok(None)` means a program of that name
-/// exists in `cwd` or on PATH, so the normal path runs it.
+/// exists in `cwd` or on PATH, so the normal path runs it. Without PowerShell on the host the
+/// result is the lookup's own "command not found" (127).
 pub(super) async fn run(
     cmd: &str,
     cwd: &Path,
@@ -52,10 +60,7 @@ pub(super) async fn run(
         let word = first_word(cmd).to_string();
         move |env: &Env| match runner_win::resolve_executable(OsStr::new(&word), &cwd, env) {
             Ok(_) => Lookup::Decline,
-            Err(_) => match lookup_env_ci(env, "SystemRoot") {
-                Some(root) => Lookup::Exe(PathBuf::from(root).join(POWERSHELL)),
-                None => Lookup::Fail(1, "SystemRoot is not set".to_string()),
-            },
+            Err(msg) => powershell_exe().map_or_else(|| Lookup::failed(msg), Lookup::Exe),
         }
     };
     let args = ["-NoProfile", "-NonInteractive", "-Command"]
