@@ -166,7 +166,7 @@ function Test-Lane([string]$Lane) {
     $want = '<' + ($FxTemp -replace '\\', '/') + '/q.txt>' + $NL + 'q' + $NL
     Check "$Lane/PM-I3" ((Norm $r.Out) -eq $want -and $r.Code -eq 0) "out=[$($r.Out)] err=[$($r.Err)]"
     $r = Invoke-Run -Cmd "$ps '/tmp/q.txt'" -Cwd $FxDir -Lane $Lane
-    Check "$Lane/PM-I3b" ((Norm $r.Out).StartsWith('</tmp/q.txt>' + $NL) -and $r.Code -ne 0) "out=[$($r.Out)] code=$($r.Code)"
+    Check "$Lane/PM-I3b" ((Norm $r.Out) -eq ('</tmp/q.txt>' + $NL) -and $r.Err.Length -gt 0) "out=[$($r.Out)] err=[$($r.Err)]"
 
     $r = Invoke-Run -Cmd 'pwd' -Cwd '/tmp' -Lane $Lane
     Check "$Lane/PM-I4" ((PathKey $r.Out) -eq (PathKey $FxTemp)) "out=[$($r.Out)] err=[$($r.Err)]"
