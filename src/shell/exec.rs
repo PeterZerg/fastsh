@@ -37,7 +37,8 @@ use crate::runner_win;
 use crate::web;
 use crate::workspace_cache;
 
-use super::syntax::parse_chain;
+use super::fallback::{self, Engine};
+use super::syntax::{has_heredoc, parse_chain, ChainErr};
 use super::boundary::{merged_env, run_boundary, sync_live_env_var, Lookup};
 use super::fence::{
     blocked_root_err, canonicalize_clean, check_path_within_root_access, is_reparse_or_symlink,
@@ -4059,7 +4060,27 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         ));
     }
 
-    let mut list = parse_chain(cmd).map_err(|e| anyhow::anyhow!(e.message()))?;
+    if root_owned.is_none() && has_heredoc(cmd) {
+        if let Engine::Bash(bash) = fallback::current() {
+            return fallback::run(bash, cmd, &resolved_cwd, extra_env, ephemeral_direct, start, timeout_ms, cancel.as_ref()).await;
+        }
+    }
+    let mut list = match parse_chain(cmd) {
+        Ok(list) => list,
+        Err(ChainErr::Parse(msg)) if root_owned.is_some() => {
+            return Err(anyhow::anyhow!("{msg} (bash fallback disabled under --root)"));
+        }
+        Err(ChainErr::Parse(msg)) => match fallback::current() {
+            Engine::Bash(bash) => {
+                return fallback::run(bash, cmd, &resolved_cwd, extra_env, ephemeral_direct, start, timeout_ms, cancel.as_ref()).await;
+            }
+            Engine::Missing(p) => {
+                return Err(anyhow::anyhow!("{msg} (FASTSH_BASH not found: {})", p.display()));
+            }
+            Engine::Off => return Err(anyhow::anyhow!(msg)),
+        },
+        Err(e) => return Err(anyhow::anyhow!(e.message())),
+    };
 
     let mut ast_info = AstWalkInfo::default();
     if let Some(extra) = extra_env {

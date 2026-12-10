@@ -1,6 +1,7 @@
 mod batch;
 mod boundary;
 mod exec;
+mod fallback;
 mod fence;
 mod fs_ops;
 mod preprocess;
