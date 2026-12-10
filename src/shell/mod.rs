@@ -1,4 +1,5 @@
 mod batch;
+mod boundary;
 mod exec;
 mod fence;
 mod fs_ops;

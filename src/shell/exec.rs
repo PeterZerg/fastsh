@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -36,6 +37,7 @@ use crate::runner_win;
 use crate::web;
 use crate::workspace_cache;
 
+use super::boundary::{merged_env, run_boundary, sync_live_env_var, Lookup};
 use super::fence::{
     blocked_root_err, canonicalize_clean, check_path_within_root_access, is_reparse_or_symlink,
     normalize_windows_path, resolve_arg_path, resolve_cwd, ExecCtx, PathAccess,
@@ -3616,7 +3618,7 @@ pub(super) fn reset_direct_external_hits() {
 
 /// Assembles a `RunOutput` from the shared stats, matching the deno path's
 /// field population exactly.
-fn direct_run_output(
+pub(super) fn direct_run_output(
     start: Instant,
     exit_code: i32,
     stdout: String,
@@ -3713,158 +3715,34 @@ async fn try_direct_external(
         return Ok(None);
     }
 
-    let stats = Arc::new(ExecStats::default());
-    stats.used_external.store(true, Ordering::Relaxed);
     #[cfg(test)]
     DIRECT_EXTERNAL_HITS.with(|hits| hits.set(hits.get() + 1));
 
-    if cancel.is_some_and(CancelHandle::is_cancelled) {
-        return Ok(Some(direct_run_output(
-            start,
-            124,
-            String::new(),
-            String::new(),
-            &stats,
-        )));
-    }
-    if timeout_ms == Some(0) {
-        stats.timed_out.store(true, Ordering::Release);
-        stats.abort_flag.store(true, Ordering::Release);
-        return Ok(Some(direct_run_output(
-            start,
-            124,
-            String::new(),
-            String::new(),
-            &stats,
-        )));
-    }
-
-    let watch = cancel.is_some() || timeout_ms.is_some();
-    let abort_event = if watch {
-        runner_win::create_manual_reset_event().ok().map(Arc::new)
-    } else {
-        None
-    };
-    let deadline = timeout_ms.map(|ms| start + Duration::from_millis(ms));
-    let name_owned = name.clone();
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
     let cwd_owned = cwd.to_path_buf();
-    let inv_root = root.map(|p| p.to_path_buf()).unwrap_or_else(|| cwd.to_path_buf());
-    let stats_for_ext = stats.clone();
-    let abort_ev_for_ext = abort_event.clone();
+    let invalidate_root = (!is_readonly_external(name, &os_args))
+        .then(|| root.map(|p| p.to_path_buf()).unwrap_or_else(|| cwd.to_path_buf()));
     let proc_env = runner_win::cached_process_env_ref();
-
-    let mut handle = tokio::task::spawn_blocking(move || -> (i32, String, String) {
-        let exe = match runner_win::resolve_executable(OsStr::new(&name_owned), &cwd_owned, proc_env) {
-            Ok(p) => p,
-            Err(msg) => {
-                let code = if msg.contains("command not found") { 127 } else { 1 };
-                return (code, String::new(), format!("{msg}\n"));
-            }
-        };
-        let res = runner_win::run_external::<std::io::Empty>(
-            &exe,
-            &os_args,
-            &cwd_owned,
-            proc_env,
-            None,
-            deadline,
-            &stats_for_ext.abort_flag,
-            abort_ev_for_ext.as_deref(),
-        );
-        if !is_readonly_external(&name_owned, &os_args) {
-            workspace_cache::global().invalidate_tree(&inv_root);
-        }
-        match res {
-            Ok(ext) => {
-                if ext.reaped_helpers > 0 {
-                    stats_for_ext
-                        .reaped_helpers
-                        .fetch_add(ext.reaped_helpers, Ordering::Relaxed);
-                }
-                if ext.timed_out {
-                    stats_for_ext.timed_out.store(true, Ordering::Relaxed);
-                }
-                let pref = crate::encoding::fallback_preference_from_env_map(None);
-                let (dec_out, raw_bin) = crate::encoding::decode_vec_smart_preserving_binary(
-                    ext.stdout,
-                    pref,
-                    true,
-                    ephemeral,
-                );
-                if let Ok(mut g) = stats_for_ext.raw_stdout_bytes.lock() {
-                    *g = raw_bin;
-                }
-                let dec_err = crate::encoding::decode_vec_smart(ext.stderr, pref, true);
-                let lost = dec_out.invalid_sequences + dec_err.invalid_sequences;
-                if lost > 0 {
-                    stats_for_ext
-                        .lossy_replacements
-                        .fetch_add(lost, Ordering::Relaxed);
-                }
-                (ext.exit_code, dec_out.text, dec_err.text)
-            }
-            Err(msg) => (1, String::new(), format!("{msg}\n")),
-        }
-    });
-
-    let (exit_code, stdout, stderr) = if !watch {
-        handle
-            .await
-            .map_err(|e| anyhow::anyhow!("direct external task failed: {e}"))?
-    } else {
-        enum RaceOutcome {
-            Done(Result<(i32, String, String), tokio::task::JoinError>),
-            Cancelled,
-            TimedOut,
-        }
-        let cancel_fut = async {
-            match cancel {
-                Some(c) => c.cancelled().await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        let timeout_fut = async {
-            match timeout_ms {
-                Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        let outcome = tokio::select! {
-            res = &mut handle => RaceOutcome::Done(res),
-            _ = cancel_fut => RaceOutcome::Cancelled,
-            _ = timeout_fut => RaceOutcome::TimedOut,
-        };
-        match outcome {
-            RaceOutcome::Done(res) => res
-                .map_err(|e| anyhow::anyhow!("direct external task failed: {e}"))?,
-            aborted @ (RaceOutcome::Cancelled | RaceOutcome::TimedOut) => {
-                if matches!(aborted, RaceOutcome::TimedOut) {
-                    stats.timed_out.store(true, Ordering::Release);
-                }
-                stats.abort_flag.store(true, Ordering::Release);
-                if let Some(ref ev) = abort_event {
-                    runner_win::signal_event(ev);
-                }
-                match tokio::time::timeout(Duration::from_millis(120), &mut handle).await {
-                    Ok(Ok((_, out, err))) => (124, out, err),
-                    Ok(Err(join_err)) => return Err(join_err.into()),
-                    Err(_elapsed) => (124, String::new(), String::new()),
-                }
-            }
+    let lookup = {
+        let name = name.clone();
+        let cwd = cwd_owned.clone();
+        move || match runner_win::resolve_executable(OsStr::new(&name), &cwd, proc_env) {
+            Ok(p) => Lookup::Exe(p),
+            Err(msg) => Lookup::Fail(if msg.contains("command not found") { 127 } else { 1 }, msg),
         }
     };
-
-    let exit_code = if stats.timed_out.load(Ordering::Relaxed)
-        || stats.abort_flag.load(Ordering::Relaxed)
-    {
-        124
-    } else {
-        exit_code
-    };
-    Ok(Some(direct_run_output(
-        start, exit_code, stdout, stderr, &stats,
-    )))
+    run_boundary(
+        lookup,
+        os_args,
+        Cow::Borrowed(proc_env),
+        cwd_owned,
+        invalidate_root,
+        ephemeral,
+        start,
+        timeout_ms,
+        cancel,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4253,27 +4131,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
 
     let abort_event = runner_win::create_manual_reset_event().ok().map(Arc::new);
 
-    let mut env_vars = runner_win::cached_process_env();
-    if std::env::var_os("FASTSH_NO_BUILTIN").is_some() {
-        sync_live_env_var(&mut env_vars, "FASTSH_NO_BUILTIN");
-    }
-    sync_live_env_var(&mut env_vars, "FASTSH_FALLBACK_ENCODING");
-    if let Some(extra) = extra_env {
-        for (k, v) in extra {
-            let stale_key = env_vars
-                .keys()
-                .find(|existing| {
-                    existing
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(&k.to_string_lossy())
-                })
-                .cloned();
-            if let Some(sk) = stale_key {
-                env_vars.remove(&sk);
-            }
-            env_vars.insert(k.clone(), v.clone());
-        }
-    }
+    let env_vars = merged_env(extra_env);
     let handle = tokio::runtime::Handle::current();
     let stats_for_thread = stats.clone();
     let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
@@ -4583,19 +4441,6 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         web_hits: stats.web_hits.load(Ordering::Relaxed),
         web_cached_hits: stats.web_cached_hits.load(Ordering::Relaxed),
     })
-}
-
-fn sync_live_env_var(env_vars: &mut HashMap<OsString, OsString>, name: &str) {
-    let stale_key = env_vars
-        .keys()
-        .find(|existing| existing.to_string_lossy().eq_ignore_ascii_case(name))
-        .cloned();
-    if let Some(sk) = stale_key {
-        env_vars.remove(&sk);
-    }
-    if let Some(live_val) = std::env::var_os(name) {
-        env_vars.insert(OsString::from(name), live_val);
-    }
 }
 
 /// Bounded capture writer mirroring `runner_win::PipeSink::capped`: retains the
